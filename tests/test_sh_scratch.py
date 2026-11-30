@@ -10,15 +10,14 @@ import numpy as np
 import pytest
 
 from trainer.backend.compute.device import create_device
-from trainer.config.config import DensifyConfig, StructureConfig
-from trainer.backend.memory import buffers
 from trainer.backend.densify.morton import MortonReorder
 from trainer.backend.densify.simple_densifier import SimpleDensifier
+from trainer.backend.memory import buffers
 from trainer.backend.memory.arena import ArenaCommitter
 from trainer.backend.render.pipeline import TrainingPipeline
 from trainer.common.sh import pack_features_rest, sh_rest_coeffs
+from trainer.config.config import AppearanceConfig, DensifyConfig, StructureConfig
 from trainer.config.config_types import DensificationMode
-from trainer.config.config import AppearanceConfig
 
 GAUSSIAN_FLOAT_COUNT = 14
 ADAM_STATE_FLOAT_COUNT = 28
@@ -65,7 +64,7 @@ def test_allocator_shrinks_scratch_not_persistent_moments(monkeypatch, degree) -
         def uint_buffer(self, label, *shape):
             return self.typed_buffer(label, "uint", *shape)
 
-        def i64_buffer(self, label, *shape):
+        def fixed_buffer(self, label, *shape):
             return self.typed_buffer(label, "int64_t", *shape)
 
         def indirect_buffer(self, label, records=1):

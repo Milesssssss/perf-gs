@@ -38,6 +38,8 @@ Sparse pixel supervision with NVIDIA’s spatiotemporal blue-noise masks require
 
 The trainer opens its viewer by default. Use `--no-viewer` for headless training, or `--wait-for-viewer` to inspect the initial Gaussians before starting. Vulkan is the default backend except on Apple Silicon, where the default is Metal. On Windows, select D3D12 with `--backend d3d12`. Pass `--backend vulkan` or `--backend metal` to override the default. Metal verifies native GPU indirect dispatch before loading a scene; unsupported runtimes fail with a setup command instead of replaying every indirect launch through the CPU. [Apple Silicon setup](apple-silicon.md)
 
+`--fixed-point auto` keeps the original int64 accumulators on Metal and selects a supported format on Vulkan/D3D12. `--fixed-point int32` explicitly uses the upstream's 4-byte accumulators and lower fixed-point scale; `--fixed-point int64` requests the original 8-byte format. The int32 Metal path is an experiment: it reduces accumulator storage and atomic work, but still needs same-machine speed and held-out quality validation before becoming the default. The effective format is recorded in `run_report.json` under `device.fixed_point`. [Three-mode Mac comparison](apple-silicon.md#current-optimization-reduce-accumulator-cost)
+
 During optimization the viewer presents at up to 15 frames per second so training can use the same GPU. Pausing the run or viewing the completed model restores the viewer’s normal refresh rate.
 
 Choose a preset with `--preset` or in the viewer. All presets use stereo matches from training views and a lens response fitted from training landmarks. [RTX 4090 benchmarks](benchmarks.md#rtx-4090-presets) · [RTX 4080 benchmarks](benchmarks.md#current-presets)

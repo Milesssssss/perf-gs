@@ -18,6 +18,7 @@ import pytest
 from _pipeline_testkit import TestPipeline
 
 from trainer.backend.compute.device import create_device, create_slang_session
+from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.backend.memory.ndbuffer import make_ndbuffer
 from trainer.config.config import LossConfig
 from trainer.data.dataset import simple_camera
@@ -143,7 +144,7 @@ def test_projection_backward_resets_the_seeds(backend: str) -> None:
 
     first = _grads_with(pipeline, _deep_scene(100, seed=3), camera)
     for name, buffer in pipeline.buffers.gradients.seeds.items():
-        seeds = np.frombuffer(buffer.to_numpy().tobytes(), dtype=np.int64)
+        seeds = np.frombuffer(buffer.to_numpy().tobytes(), dtype=fixed_point_format(pipeline.slang_session).dtype)
         assert not seeds.any(), f"seed {name} not reset by projection_backward"
 
     pipeline.forward_and_loss(camera)

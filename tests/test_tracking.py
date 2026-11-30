@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _pipeline_testkit import TestPipeline
+
+from trainer.backend.compute.device import create_device
+from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.config.config import DensificationProperties, IterationContextualVariables
 from trainer.data.dataset import simple_camera
-from trainer.backend.compute.device import create_device
-
 
 BACKENDS = ["vulkan", "d3d12"]
 
@@ -187,4 +187,5 @@ def test_untracked_step_leaves_the_screen_gradient_alone(backend: str) -> None:
     for name in ("visibility_count", "grad_mean_2d_mag"):
         np.testing.assert_array_equal(untracked[name], tracked[name], err_msg=name)
     for buffer in (pipeline.buffers.gradients.screen_x, pipeline.buffers.gradients.screen_y):
-        assert not np.frombuffer(buffer.to_numpy().tobytes(), dtype=np.int64).any()
+        assert not np.frombuffer(buffer.to_numpy().tobytes(),
+                                 dtype=fixed_point_format(pipeline.slang_session).dtype).any()

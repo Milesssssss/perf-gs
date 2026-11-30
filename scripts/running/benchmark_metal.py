@@ -1,12 +1,15 @@
 # Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-"""Run one reproducible Metal smoke test or training benchmark.
+"""Run one reproducible Metal or Vulkan smoke test or training benchmark.
 
-Examples (run in the environment installed by scripts/setup_metal.py):
+Examples (use an environment that supports the selected backend):
   python scripts/running/benchmark_metal.py --scene datasets/tandt/truck
   python scripts/running/benchmark_metal.py --scene /data/room --preset quality --iters 3500 --downsample 2
   python scripts/running/benchmark_metal.py --scene /data/room --preset quality+ --iters 0 --downsample 2
   python scripts/running/benchmark_metal.py --scene /data/room --baseline /path/to/run_report.json --dry-run
+  python scripts/running/benchmark_metal.py --scene /data/garden --backend metal --fixed-point int64
+  python scripts/running/benchmark_metal.py --scene /data/garden --backend metal --fixed-point int32
+  python scripts/running/benchmark_metal.py --scene /data/garden --backend vulkan --fixed-point int32
 
 The default is a 300-step Balanced smoke test, not a full-quality result. Timing
 comes from the trainer's frozen train_wall_s, never from package installation or
@@ -14,7 +17,9 @@ the subprocess clock. The original run_report.json and console log are retained.
 
 Schema v2 replaces v1's acceptance_passed with functional_acceptance_passed;
 the exit code still reports functional checks, never a validated speedup. Raw
-run reports and v1 benchmark records remain accepted as baselines.
+run reports and v1 benchmark records remain accepted as baselines. Backend and
+fixed-point precision are explicit comparison variables, not matched recipe
+constraints; their changes cannot establish a backend-only speedup.
 """
 
 from __future__ import annotations
@@ -37,10 +42,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "perf-gs.metal-benchmark.v2"
 PRESETS = ("ultrafast", "balanced", "quality", "quality+")
 
-# Output, observation and backend choices are recorded separately. Remaining
+# Output, observation and experiment variables are recorded separately. Remaining
 # shared CLI fields describe the training recipe and must match for an A/B.
 NON_RECIPE_ARGS = {
-    "scene", "run_name", "backend", "seed", "preset", "iters", "downsample", "width", "height",
+    "scene", "run_name", "backend", "fixed_point", "seed", "preset", "iters", "downsample", "width", "height",
     "hub", "no_viewer", "wait_for_viewer", "save_ply", "run_report", "save_test_renders",
     "final_test_psnr", "compute_final_metrics", "eval_lpips", "render_fps_frames",
     "write_ground_truths", "nsight_debug_names", "profile_run", "capture_external",
@@ -58,6 +63,9 @@ def _positive(value: str) -> int:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     result.add_argument("--scene", type=Path, required=True)
+    result.add_argument("--backend", choices=("metal", "vulkan"), default="metal")
+    result.add_argument("--fixed-point", choices=("auto", "int32", "int64"), default="auto",
+                        help="accumulator mode; effective precision is read from the compiled-session run report")
     result.add_argument("--preset", choices=PRESETS, default="balanced")
     result.add_argument("--iters", type=int, default=300,
                         help="300 by default (smoke); 0 requires quality+ and runs until plateau")
@@ -69,15 +77,19 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--baseline", type=Path, help="existing run_report.json or metal_benchmark.json")
     result.add_argument("--output", type=Path, help="new summary JSON; default: run directory/metal_benchmark.json")
     result.add_argument("--eval-lpips", action="store_true", help="request optional LPIPS after the timed loop")
+    result.add_argument("--save-test-renders", action="store_true",
+                        help="save held-out PNGs after the timed loop for external RGB8 scoring")
     result.add_argument("--stage-timing-every", type=int, default=0,
-                        help="optional sampled timings (perturbs the run); no timestamp support is required")
+                        help="off by default; sampled timings require working RHI timestamp queries "
+                             "(currently unavailable on Metal) and perturb the measured run")
     result.add_argument("--dry-run", action="store_true", help="print the command; do not import SlangPy or train")
     return result
 
 
 def trainer_command(args: argparse.Namespace, run_name: str) -> list[str]:
     command = [args.python, "-m", "trainer.frontend.app", "--scene", str(args.scene.resolve()),
-               "--backend", "metal", "--preset", args.preset, "--iters", str(args.iters),
+               "--backend", args.backend, "--fixed-point", args.fixed_point,
+               "--preset", args.preset, "--iters", str(args.iters),
                "--seed", str(args.seed), "--run-name", run_name, "--no-viewer", "--run-report",
                "--eval", "1", "--eval-holdout-stride", "8", "--eval-every", "0",
                "--preview-every", "0", "--log-every", "0", "--render-all-every", "0",
@@ -87,6 +99,8 @@ def trainer_command(args: argparse.Namespace, run_name: str) -> list[str]:
         command += ["--downsample", str(args.downsample)]
     if args.eval_lpips:
         command.append("--eval-lpips")
+    if args.save_test_renders:
+        command.append("--save-test-renders")
     return command
 
 
@@ -154,9 +168,53 @@ def measured_metrics(report: dict) -> dict:
     return result
 
 
+def execution_modes(report: dict) -> dict:
+    """Keep requests separate from actual device/session metadata, including unknowns."""
+    cli, device = report.get("cli_args") or {}, report.get("device") or {}
+    backend, backend_source = None, None
+    for field in ("type", "api_name"):
+        value = str(device.get(field, "")).lower().rsplit(".", 1)[-1]
+        if value in ("metal", "vulkan", "d3d12"):
+            backend, backend_source = value, f"run_report.device.{field}"
+            break
+    raw = device.get("fixed_point")
+    raw = raw if isinstance(raw, dict) else {}
+    fixed = {key: raw.get(key) for key in
+             ("dtype", "buffer_dtype", "scale", "bytes", "removal_cost_scale", "source")}
+    fixed["requested"] = raw.get("requested") or cli.get("fixed_point")
+    fixed["status"] = "reported" if fixed["dtype"] in ("int32", "int64") else "unknown"
+    return {"backend": {"requested": cli.get("backend"), "effective": backend, "source": backend_source},
+            "fixed_point": fixed}
+
+
+def comparison_variables(now: dict, before: dict) -> dict:
+    """Describe backend/precision changes without treating missing metadata as equal precision."""
+    variables, unknowns = {}, []
+    for label, summary in (("baseline", before), ("current", now)):
+        fixed = summary["fixed_point"]
+        variables[label] = {
+            "backend": {key: summary["backend"][key] for key in ("requested", "effective")},
+            "fixed_point": {"requested": fixed["requested"], "effective": {
+                key: fixed[key] for key in ("dtype", "buffer_dtype", "scale", "bytes", "removal_cost_scale")}},
+        }
+        if summary["backend"]["effective"] is None:
+            unknowns.append(f"{label}.backend.effective")
+        for key, value in variables[label]["fixed_point"]["effective"].items():
+            if value is None:
+                unknowns.append(f"{label}.fixed_point.{key}")
+    return {"variable_changes": [
+                {"variable": key, "baseline": variables["baseline"][key], "current": variables["current"][key]}
+                for key in ("backend", "fixed_point") if variables["baseline"][key] != variables["current"][key]],
+            "variable_unknowns": unknowns,
+            "variable_note": "Backend and fixed-point precision are explicit variables. This pair does not establish a backend-only speedup."}
+
+
 def indirect_status(report: dict) -> dict:
     diagnostic = (report.get("device") or {}).get("metal_indirect")
     diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
+    if execution_modes(report)["backend"]["effective"] == "vulkan":
+        return {"status": "not_applicable", "native_verified": None, "cpu_replay_enabled": None,
+                "diagnostic": diagnostic, "note": "The Metal-only startup probe is not required for Vulkan."}
     verified = (diagnostic.get("native_verified") is True
                 and diagnostic.get("probe_passed") is True
                 and diagnostic.get("cpu_replay_enabled") is False)
@@ -189,6 +247,7 @@ def summarize(report: dict) -> dict:
         "n_gaussians": (report.get("model") or {}).get("n_gaussians"),
         "metrics": measured_metrics(report),
         "metric_protocol": "Native float-render sRGB PSNR/SSIM, mean across held-out views; not Graphdeco RGB8 scoring.",
+        **execution_modes(report),
         "metal_indirect": indirect_status(report),
     }
 
@@ -219,6 +278,7 @@ def compare_reports(current: dict, baseline: dict) -> dict:
             deltas[name] = metric["value"] - old["value"]
     return {
         "identity_match": True,
+        **comparison_variables(now, before),
         "baseline_iters_completed": before["iters_completed"], "current_iters_completed": now["iters_completed"],
         "baseline_train_wall_s": before["timing"]["train_wall_s"],
         "current_train_wall_s": now["timing"]["train_wall_s"],
@@ -248,6 +308,7 @@ def performance_assessment(comparison: dict | None) -> dict:
         "train_wall_change_percent": change_pct,
         "note": ("Single paired observation only; no speedup or causal explanation is validated. "
                  "Recipe matching does not verify identical runtimes or hardware. "
+                 "Backend and fixed-point changes cannot be attributed to the backend alone. "
                  + ("Positive change means the measured training loop was slower."
                     if same_steps else "Completed step counts differ, so total times do not isolate backend speed.")),
     }
@@ -346,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         cli.error("--iters must be positive, or 0 with --preset quality+")
     if args.stage_timing_every < 0:
         cli.error("--stage-timing-every cannot be negative")
-    name = args.run_name or (f"metal_{args.preset}_{args.seed}_"
+    name = args.run_name or (f"{args.backend}_{args.fixed_point}_{args.preset}_{args.seed}_"
                             f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid.uuid4().hex[:8]}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_+.\-]*", name):
         cli.error("--run-name must be a single name containing letters, digits, underscores, dots, + or -")
@@ -395,7 +456,13 @@ def main(argv: list[str] | None = None) -> int:
             result["comparison"] = compare_reports(report, baseline)
             result["comparison"]["baseline_path"] = str(args.baseline.resolve())
             result["performance_acceptance"] = performance_assessment(result["comparison"])
-        if not result["summary"]["metal_indirect"]["native_verified"]:
+        effective_backend = result["summary"]["backend"]["effective"]
+        if effective_backend is not None and effective_backend != args.backend:
+            raise ValueError(f"Requested backend {args.backend}, but the device report identifies {effective_backend}")
+        effective_fixed = result["summary"]["fixed_point"]["dtype"]
+        if args.fixed_point != "auto" and effective_fixed != args.fixed_point:
+            raise ValueError(f"Requested fixed-point {args.fixed_point}, but compiled-session report identifies {effective_fixed or 'unknown'}")
+        if (args.backend == "metal" or effective_backend == "metal") and not result["summary"]["metal_indirect"]["native_verified"]:
             raise ValueError("Native Metal indirect was not verified in the run report; functional acceptance failed")
         result["functional_acceptance_passed"] = True
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -411,6 +478,15 @@ def main(argv: list[str] | None = None) -> int:
     print(performance["note"])
     if result["functional_acceptance_passed"]:
         summary = result["summary"]
+        fixed = summary["fixed_point"]
+        print(f"Backend: {summary['backend']['effective'] or 'unknown'} (requested: {args.backend}); "
+              f"fixed-point: {fixed['dtype'] or 'unknown'}, bytes: {fixed['bytes']}, scale: {fixed['scale']} "
+              f"(requested: {fixed['requested'] or 'unknown'})")
+        if "comparison" in result:
+            print("Comparison variables: " + json.dumps(result["comparison"]["variable_changes"]))
+            print(result["comparison"]["variable_note"])
+            if result["comparison"]["variable_unknowns"]:
+                print("Unknown comparison metadata: " + ", ".join(result["comparison"]["variable_unknowns"]))
         print(f"{summary['purpose']}: {summary['timing']['train_wall_s']:.3f} s / "
               f"{summary['iters_completed']} steps = {summary['timing']['ms_per_step']:.3f} ms/step")
         print(summary["quality_interpretation"])

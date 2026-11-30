@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _pipeline_testkit import TestPipeline
+
+from trainer.backend.compute.fixed_point import ETA_FIXED_SCALE, fixed_point_format
 from trainer.config.config import DensifyConfig, StructureConfig
 from trainer.data.dataset import simple_camera
 
@@ -70,15 +71,16 @@ def _set_eta(p: TestPipeline, idx: int, *, n_total: int,
     w(b.eta.components["n_high"], n_high)
     w(b.eta.components["n_low"], n_low)
     for ax, key in enumerate(("max_x", "max_y", "max_z")):
-        w(b.eta.components[key], int(eta_max[ax] * 65536.0))
+        w(b.eta.components[key], int(eta_max[ax] * ETA_FIXED_SCALE))
 
-    # is_grad_high signal: avg_grad = (mag/65536)/vis, compared against the
+    # is_grad_high signal: avg_grad = (mag/fixed_scale)/vis, compared against the
     # convention-scaled floor grad_threshold*W*H*3 (~0.12 at 64x64). Set vis=1
     # and a mag comfortably above it (or at zero, below).
     vis = 1
-    mag = int(1.0 * 65536.0) if grad_high else 0  # avg_grad = 1.0 (>> ~0.12 floor), or 0
+    fixed_format = fixed_point_format(p.slang_session)
+    mag = int(fixed_format.scale) if grad_high else 0  # avg_grad = 1.0 (>> ~0.12 floor), or 0
     w(b.densification.visibility_count, vis)
-    a = np.zeros(N, dtype=np.int64)
+    a = np.zeros(N, dtype=fixed_format.dtype)
     a[idx] = mag
     b.densification.grad_mean_2d_mag.copy_from_numpy(a)
 
@@ -297,9 +299,11 @@ def test_candidate_compaction_partial_wave_and_reuse(gpu_device) -> None:
     b.eta.components["n_high"].copy_from_numpy(total)
     b.eta.components["n_low"].copy_from_numpy(np.zeros_like(total))
     for axis in ("max_x", "max_y", "max_z"):
-        b.eta.components[axis].copy_from_numpy(total * 65536)
+        b.eta.components[axis].copy_from_numpy(total * int(ETA_FIXED_SCALE))
     b.densification.visibility_count.copy_from_numpy((total > 0).astype(np.uint32))
-    b.densification.grad_mean_2d_mag.copy_from_numpy((total > 0).astype(np.int64) * 65536)
+    fixed_format = fixed_point_format(p.slang_session)
+    b.densification.grad_mean_2d_mag.copy_from_numpy(
+        (total > 0).astype(fixed_format.dtype) * int(fixed_format.scale))
     p.structure_densifier.densify(StructureConfig(dense_scale=0.2))
     assert _count(p) == 514
     assert int(b.structure.children_sum.to_numpy()[0]) == n
@@ -481,7 +485,8 @@ def test_scoring_kernel_flags_large_gaussian(gpu_device) -> None:
         # grad so the test isolates the eta/frequency behaviour.
         N = p.max_splats
         p.buffers.densification.visibility_count.copy_from_numpy(np.ones(N, dtype=np.uint32))
-        mag = np.full(N, int(1.0 * 65536.0), dtype=np.int64)
+        fixed_format = fixed_point_format(p.slang_session)
+        mag = np.full(N, int(fixed_format.scale), dtype=fixed_format.dtype)
         p.buffers.densification.grad_mean_2d_mag.copy_from_numpy(mag)
 
     # Large gaussian -> big projected extent -> eta > 1 -> should split.
@@ -584,13 +589,14 @@ def test_eta_carried_through_filler_densify(gpu_device) -> None:
     wbuf(p.buffers.eta.components["max_z"], [120, 220, 320, 420])
 
     # Grad/visibility signal driving the KEEP/CLONE/SPLIT decision. avg_grad =
-    # (mag/65536)/vis; the internal floor is grad_thresh * W*H*3 = 0.0002 *
+    # (mag/fixed_scale)/vis; the internal floor is grad_thresh * W*H*3 = 0.0002 *
     # 64*64*3 = ~2.46. Give idx 1,2 avg_grad = 5.0 (>> floor) and idx 0 zero
     # grad (-> KEEP). vis=1 for all live slots.
     vis = np.zeros(N, dtype=np.uint32); vis[:4] = 1
     p.buffers.densification.visibility_count.copy_from_numpy(vis)
-    mag = np.zeros(N, dtype=np.int64)
-    mag[1] = mag[2] = int(5.0 * 65536.0)   # avg_grad = 5.0 >> ~2.46 floor
+    fixed_format = fixed_point_format(p.slang_session)
+    mag = np.zeros(N, dtype=fixed_format.dtype)
+    mag[1] = mag[2] = int(5.0 * fixed_format.scale)   # avg_grad = 5.0 >> ~2.46 floor
     mag[0] = mag[3] = 0                     # KEEP / (PRUNE decided by opacity)
     p.buffers.densification.grad_mean_2d_mag.copy_from_numpy(mag)
 

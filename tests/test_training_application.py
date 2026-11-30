@@ -111,11 +111,21 @@ def test_device_factory_passes_resolved_specialization(monkeypatch) -> None:
     assert create_training_device(args) is sentinel
     assert captured == {
         "backend": "vulkan",
+        "fixed_point": "auto",
         # --nsight-debug-names defaults to off unless --capture-external.
         "enable_debug": False,
         "shader_debug_info": False,
         "defines": {"BACKWARD_PIXEL_STRIDE": "2u", "ADAM_MOMENTS_BF16": "1"},
     }
+
+
+def test_device_factory_passes_explicit_accumulator_format(monkeypatch) -> None:
+    captured = {}
+    monkeypatch.setattr("trainer.frontend.factory.create_device",
+                        lambda **kwargs: captured.update(kwargs) or object())
+    create_training_device(_parse("--backend", "metal", "--fixed-point", "int32"))
+    assert captured["fixed_point"] == "int32"
+    assert captured["backend"] == "metal"
 
 
 def test_pipeline_factory_separates_configuration_ownership(monkeypatch) -> None:

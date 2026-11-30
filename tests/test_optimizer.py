@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _pipeline_testkit import TestPipeline
-from trainer.config.config import LossConfig
+
 from trainer.backend.compute.device import create_device
+from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.backend.memory.buffers import GRAD_SCALAR_COMPONENTS
 from trainer.backend.optimize.adam import AdamOptimizer
-
+from trainer.config.config import LossConfig
 
 BACKENDS = ["vulkan", "d3d12"]
 
@@ -30,7 +30,6 @@ BACKENDS = ["vulkan", "d3d12"]
 BETA1 = 0.9
 BETA2 = 0.999
 EPS = 1e-8
-FIXED_SCALE = 65536.0
 
 # Packed Gaussian3D channel index -> LR group, in GRAD_SCALAR_COMPONENTS (SoA)
 # order. The 14 gradient buffers and both AoS moments follow this order.
@@ -103,13 +102,14 @@ def test_adam_step_matches_reference(backend: str) -> None:
     # Known fixed-point gradients, distinct per (component, gaussian) so a
     # mis-wiring (swapped m/v, wrong LR, wrong param slot) shows as a mismatch.
     rng = np.random.default_rng(1234)
+    fixed_format = fixed_point_format(p.slang_session)
     grad_raw = {}
     for ci, name in enumerate(GRAD_SCALAR_COMPONENTS):
         vals = (0.5 + 0.13 * ci) + 0.37 * np.arange(N) + rng.uniform(-0.1, 0.1, N)
-        fixed = np.zeros(max_splats, dtype=np.int64)
-        fixed[:N] = np.round(vals * FIXED_SCALE).astype(np.int64)
+        fixed = np.zeros(max_splats, dtype=fixed_format.dtype)
+        fixed[:N] = np.round(vals * fixed_format.scale).astype(fixed_format.dtype)
         p.buffers.gradients.params[name].copy_from_numpy(fixed)
-        grad_raw[name] = fixed[:N].astype(np.float64) / FIXED_SCALE
+        grad_raw[name] = fixed[:N].astype(np.float64) / fixed_format.scale
 
     lr = dict(mean=1e-3, scale=5e-3, rot=2e-3, opacity=5e-2, color=2.5e-3)
     bc1 = 1.0 - BETA1 ** 5
@@ -163,5 +163,5 @@ def test_adam_step_matches_reference(backend: str) -> None:
     # Adam must zero the grad accumulators for the next iteration.
     for name in GRAD_SCALAR_COMPONENTS:
         raw = np.frombuffer(p.buffers.gradients.params[name].to_numpy().tobytes(),
-                            dtype=np.int64)
+                            dtype=fixed_format.dtype)
         assert np.all(raw[:N] == 0), f"grad buffer {name} not zeroed after Adam"

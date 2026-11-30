@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-"""CPU-only contracts for the single-scene Metal acceptance runner."""
+"""CPU-only contracts for the single-scene backend/precision acceptance runner."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def report(tmp_path):
         "iters_requested": 300,
         "iters_completed": 300,
         "cli_args": {"preset": "balanced", "seed": 42, "max_splats": 2_600_000,
-                     "backend": "metal", "stage_timing_every": 0},
+                     "backend": "metal", "fixed_point": "auto", "stage_timing_every": 0},
         "scene": {"width": 1557, "height": 1038, "downsample": 2, "eval_holdout": True,
                   "holdout_stride": 8, "test_indices": [0, 8], "n_test": 2},
         "timing": {"train_wall_s": 30.0, "train_active_s": 29.9,
@@ -31,6 +31,9 @@ def report(tmp_path):
                                  {"cam_idx": 8, "psnr_srgb": 21.0, "ssim_srgb": 0.8, "lpips": None}]},
         "model": {"n_gaussians": 1234, "sh_degree": 2, "max_splats": 2_600_000},
         "device": {"adapter_name": "Apple M5", "api_name": "Metal",
+                   "fixed_point": {"requested": "auto", "dtype": "int64", "buffer_dtype": "int64_t",
+                                   "scale": 65536.0, "bytes": 8, "removal_cost_scale": 1073741824.0,
+                                   "source": "compiled_shader_session"},
                    "metal_indirect": {"native_verified": True, "probe_passed": True,
                                       "cpu_replay_enabled": False,
                                       "probe": "gpu_written_args_chained_indirect"}},
@@ -47,6 +50,44 @@ def test_summary_uses_frozen_loop_clock_and_does_not_turn_missing_lpips_into_zer
     assert result["metrics"]["lpips"]["value"] is None
     assert result["metrics"]["lpips"]["measured"] is False
     assert result["metal_indirect"]["native_verified"] is True
+    assert result["backend"]["effective"] == "metal"
+    assert result["fixed_point"]["dtype"] == "int64"
+    assert result["fixed_point"]["scale"] == 65536.0
+    assert result["fixed_point"]["source"] == "compiled_shader_session"
+
+
+def test_missing_compiled_metadata_leaves_auto_precision_unknown(report):
+    report["device"]["fixed_point"] = None
+    result = bench.summarize(report)
+    assert result["fixed_point"]["requested"] == "auto"
+    assert result["fixed_point"]["status"] == "unknown"
+    assert result["fixed_point"]["dtype"] is None
+    assert result["fixed_point"]["scale"] is None
+    assert result["fixed_point"]["bytes"] is None
+    comparison = bench.compare_reports(report, deepcopy(report))
+    assert "baseline.fixed_point.dtype" in comparison["variable_unknowns"]
+    assert "current.fixed_point.dtype" in comparison["variable_unknowns"]
+
+
+@pytest.mark.parametrize("backend,requested", [("metal", "int32"), ("vulkan", "int32"), ("metal", "auto")])
+def test_backend_and_actual_precision_changes_are_explicit_experiment_variables(report, backend, requested):
+    baseline = deepcopy(report)
+    report["cli_args"].update(backend=backend, fixed_point=requested)
+    report["device"]["api_name"] = backend.capitalize()
+    report["device"]["fixed_point"].update(requested=requested, dtype="int32", buffer_dtype="int",
+                                         scale=4096.0, bytes=4, removal_cost_scale=16384.0)
+    result = bench.compare_reports(report, baseline)
+    changes = {change["variable"]: change for change in result["variable_changes"]}
+    assert result["identity_match"] is True
+    assert ("backend" in changes) is (backend != "metal")
+    assert changes["fixed_point"]["baseline"]["requested"] == "auto"
+    assert changes["fixed_point"]["baseline"]["effective"]["dtype"] == "int64"
+    assert changes["fixed_point"]["current"]["requested"] == requested
+    assert changes["fixed_point"]["current"]["effective"] == {
+        "dtype": "int32", "buffer_dtype": "int", "scale": 4096.0, "bytes": 4, "removal_cost_scale": 16384.0}
+    assert "does not establish a backend-only speedup" in result["variable_note"]
+    assert not result["variable_unknowns"]
+    assert bench.performance_assessment(result)["validated"] is False
 
 
 def test_zero_lpips_is_measured_only_when_views_actually_contain_it(report):
@@ -126,17 +167,25 @@ def test_dry_run_does_not_load_a_gpu_or_spawn_a_process(tmp_path, monkeypatch, c
     assert bench.main(["--scene", str(tmp_path / "not downloaded"), "--dry-run"]) == 0
     printed = capsys.readouterr().out
     assert "--backend metal" in printed
+    assert "--fixed-point auto" in printed
     assert "--iters 300" in printed
     assert "--profile-run" not in printed
     assert "--render-fps-frames 0" in printed
+    assert "--save-test-renders" not in printed
 
 
-def test_generated_command_uses_real_trainer_flags_and_leaves_metal_selected(tmp_path):
+@pytest.mark.parametrize("backend,fixed_point,save_renders", [
+    ("metal", "auto", False), ("metal", "int64", True), ("metal", "int32", True), ("vulkan", "int32", True)])
+def test_generated_command_uses_real_trainer_backend_and_precision_flags(tmp_path, backend, fixed_point, save_renders):
     from trainer.frontend.cli import parse_args
 
-    args = bench.parser().parse_args(["--scene", str(tmp_path), "--preset", "quality+", "--iters", "0"])
+    args = bench.parser().parse_args(["--scene", str(tmp_path), "--preset", "quality+", "--iters", "0",
+                                      "--backend", backend, "--fixed-point", fixed_point]
+                                     + (["--save-test-renders"] if save_renders else []))
     parsed = parse_args(bench.trainer_command(args, "dry_contract")[3:])
-    assert parsed.backend == "metal"
+    assert parsed.backend == backend
+    assert parsed.fixed_point == fixed_point
+    assert parsed.save_test_renders is save_renders
     assert parsed.preset == "quality+" and parsed.iters == 0
     assert parsed.run_report and parsed.evaluation and parsed.no_viewer
     assert parsed.eval_every == 0 and parsed.render_fps_frames == 0
@@ -247,10 +296,13 @@ def test_single_pair_never_passes_performance_acceptance(report, tmp_path, monke
     assert f"Performance acceptance: {status} (validated: false)" in capsys.readouterr().out
 
 
-def test_unverified_run_is_recorded_but_fails_acceptance(report, tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend,exit_code", [("metal", 1), ("vulkan", 0)])
+def test_missing_metal_probe_fails_only_metal_acceptance(report, tmp_path, monkeypatch, backend, exit_code):
     monkeypatch.setattr(bench, "ROOT", tmp_path)
     (tmp_path / "room").mkdir()
     report["device"].pop("metal_indirect")
+    report["cli_args"]["backend"] = backend
+    report["device"]["api_name"] = backend.capitalize()
     monkeypatch.setattr(bench, "collect_environment", lambda *a: {})
     monkeypatch.setattr(bench, "git_state", dict)
 
@@ -259,11 +311,32 @@ def test_unverified_run_is_recorded_but_fails_acceptance(report, tmp_path, monke
         return 0, 10.0
 
     monkeypatch.setattr(bench, "run_training", fake_training)
-    assert bench.main(["--scene", str(tmp_path / "room"), "--run-name", "unverified"]) == 1
+    assert bench.main(["--scene", str(tmp_path / "room"), "--run-name", "unverified", "--backend", backend]) == exit_code
     result = json.loads((tmp_path / "outputs/train/unverified/metal_benchmark.json").read_text())
-    assert result["functional_acceptance_passed"] is False
+    assert result["functional_acceptance_passed"] is (exit_code == 0)
     assert result["performance_acceptance"]["validated"] is False
-    assert result["summary"]["metal_indirect"]["status"] == "unverified"
+    assert result["summary"]["metal_indirect"]["status"] == ("unverified" if backend == "metal" else "not_applicable")
+
+
+@pytest.mark.parametrize("metadata", [None, {"dtype": "int64"}])
+def test_explicit_precision_is_not_functionally_accepted_without_matching_compiled_metadata(report, tmp_path, monkeypatch, metadata):
+    monkeypatch.setattr(bench, "ROOT", tmp_path)
+    (tmp_path / "room").mkdir()
+    report["cli_args"]["fixed_point"] = "int32"
+    report["device"]["fixed_point"] = metadata
+    monkeypatch.setattr(bench, "collect_environment", lambda *a: {})
+    monkeypatch.setattr(bench, "git_state", dict)
+
+    def fake_training(command, env, console):
+        (console.parent / "run_report.json").write_text(json.dumps(report))
+        return 0, 10.0
+
+    monkeypatch.setattr(bench, "run_training", fake_training)
+    assert bench.main(["--scene", str(tmp_path / "room"), "--run-name", "wrong_precision",
+                       "--fixed-point", "int32"]) == 1
+    result = json.loads((tmp_path / "outputs/train/wrong_precision/metal_benchmark.json").read_text())
+    assert result["functional_acceptance_passed"] is False
+    assert "Requested fixed-point int32" in result["error"]
 
 
 def test_invalid_budget_and_existing_output_are_rejected_before_training(tmp_path, monkeypatch):

@@ -3,12 +3,28 @@
 #ifndef TRAINER_FIXED_POINT_SLANG
 #define TRAINER_FIXED_POINT_SLANG
 
-// Fixed-point atomic gradient accumulation (int64, same range on every backend).
+// The optional int32 path matches upstream's fixed-point scales. It trades
+// gradient resolution and range for 32-bit storage and native 32-bit atomics.
+// Native Metal keeps the full-range int64 path unless explicitly requested.
+#ifndef FIXED_POINT_INT32
+#define FIXED_POINT_INT32 0
+#endif
+#if FIXED_POINT_INT32
+typealias fixed_t = int;
+static const float FIXED_SCALE = 4096.0;
+// Removal scores are squared RGB energy, with a scale independent of gradients.
+static const float REMOVAL_COST_SCALE = 16384.0;
+#else
+typealias fixed_t = int64_t;
 static const float FIXED_SCALE = 65536.0;
+static const float REMOVAL_COST_SCALE = 1073741824.0;
+#endif
 static const float FIXED_INV_SCALE = 1.0 / FIXED_SCALE;
+// Eta maxima use uint32 InterlockedMax in both modes; do not change their units.
+static const float ETA_FIXED_SCALE = 65536.0;
 
-int64_t toFixed(float value) { return int64_t(value * FIXED_SCALE); }
-float fromFixed(int64_t value) { return float(value) * FIXED_INV_SCALE; }
+fixed_t toFixed(float value) { return fixed_t(value * FIXED_SCALE); }
+float fromFixed(fixed_t value) { return float(value) * FIXED_INV_SCALE; }
 
 // int64 atomic add. Vulkan and D3D12 keep a single InterlockedAdd. Metal has no 64-bit
 // atomic add on any Apple GPU (only min/max on M3+), so the sum is two little-endian
@@ -17,8 +33,11 @@ float fromFixed(int64_t value) { return float(value) * FIXED_INV_SCALE; }
 // a negative addend's two's-complement high half. Callers never read the accumulator in
 // the same dispatch, so the split update is not observed half-written.
 [ForceInline]
-void atomicAddFixed(RWStructuredBuffer<int64_t> buf, uint index, int64_t delta)
+void atomicAddFixed(RWStructuredBuffer<fixed_t> buf, uint index, fixed_t delta)
 {
+#if FIXED_POINT_INT32
+    InterlockedAdd(buf[index], delta);
+#else
     __target_switch
     {
     case metal:
@@ -36,6 +55,7 @@ void atomicAddFixed(RWStructuredBuffer<int64_t> buf, uint index, int64_t delta)
     default:
         InterlockedAdd(buf[index], delta);
     }
+#endif
 }
 
 #endif // TRAINER_FIXED_POINT_SLANG

@@ -104,6 +104,7 @@ EXPECTED_DEFAULTS = {
     "splat_profile_power": 1.0,
     "splat_profile_onset": 0.0,
     "backend": "vulkan",
+    "fixed_point": "auto",
     "seed": 0,
     "mip_splatting": True,
     "mip_kernel_size": 0.1,
@@ -181,3 +182,15 @@ def test_cli_backend_choices() -> None:
     assert build_parser().parse_args(["--backend", "metal"]).backend == "metal"
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--backend", "cuda"])
+
+
+def test_fixed_point_is_independent_of_backend_and_preset() -> None:
+    for backend in ("metal", "vulkan", "d3d12"):
+        for precision in ("int32", "int64"):
+            args = build_parser().parse_args(["--backend", backend, "--fixed-point", precision])
+            assert args.fixed_point == precision
+            assert args.iters == 3000
+            assert args.downsample is None
+            assert args.sh_degree == 2
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--fixed-point", "fp16"])

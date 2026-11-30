@@ -10,6 +10,7 @@ from _colmap_testkit import write_colmap_scene
 from _pipeline_testkit import TestPipeline
 
 from trainer.backend.compute.device import create_device
+from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.backend.memory.buffers import GRAD_SCALAR_COMPONENTS
 from trainer.backend.optimize.adam import AdamOptimizer
 from trainer.backend.render.pipeline import TrainingPipeline
@@ -105,7 +106,8 @@ def test_stochastic_rounding_keeps_the_second_moment_moving(backend) -> None:
     b = pipeline.buffers
     start = np.full(16 * 14, np.float32(0.25).view(np.uint32), np.uint32)  # m=0, v=0.25
     b.adam.state.storage.copy_from_numpy(start)
-    gradient = np.full(16, 1 << 16, np.int64)  # 1.0 in fixed point
+    fixed_format = fixed_point_format(pipeline.slang_session)
+    gradient = np.full(16, int(fixed_format.scale), fixed_format.dtype)  # 1.0 in fixed point
     steps = 300
     for step in range(1, steps + 1):
         for name in GRAD_SCALAR_COMPONENTS:

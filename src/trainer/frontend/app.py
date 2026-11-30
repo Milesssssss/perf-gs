@@ -575,6 +575,7 @@ class TrainingApplication:
             "max_splats": self.args.max_splats,
             "z_near_cull": self.args.z_near_cull,
             "backend": self.args.backend,
+            "fixed_point": getattr(self.args, "fixed_point", "auto"),
             "seed": self.args.seed,
             "sample_mode": self.args.sample_mode,
             "mip_enabled": bool(self.args.mip_splatting),

@@ -15,14 +15,21 @@ import pytest
 from _pipeline_testkit import TestPipeline
 
 from trainer.backend.compute.device import create_device
-from trainer.backend.densify.removal import accumulate_removal_cost, prune_by_removal_cost
-from trainer.config.config import DensifyConfig, StructureConfig
-from trainer.config.config import DensificationProperties, IterationContextualVariables
+from trainer.backend.compute.fixed_point import fixed_point_format
+from trainer.backend.densify.removal import (
+    accumulate_removal_cost,
+    prune_by_removal_cost,
+)
+from trainer.config.config import (
+    DensificationProperties,
+    DensifyConfig,
+    IterationContextualVariables,
+    StructureConfig,
+)
 from trainer.data.dataset import simple_camera
 
 BACKENDS = ["vulkan", "d3d12"]
 SIZE = 32
-FIXED_SCALE = 65536.0
 
 
 def _pipeline(backend: str) -> TestPipeline:
@@ -52,7 +59,8 @@ def _alpha(pipeline: TestPipeline, camera, splats: dict) -> np.ndarray:
 
 def _blend_weight(pipeline: TestPipeline, count: int) -> np.ndarray:
     raw = pipeline.buffers.densification.blend_weight.to_numpy().tobytes()
-    return np.frombuffer(raw, dtype=np.int64)[:count] / FIXED_SCALE
+    fixed_format = fixed_point_format(pipeline.slang_session)
+    return np.frombuffer(raw, dtype=fixed_format.dtype)[:count] / fixed_format.scale
 
 
 def _backward(pipeline: TestPipeline, camera, track: bool) -> None:
@@ -99,8 +107,9 @@ def test_densify_prunes_underweight_splats(backend: str, structure: bool,
     # Per visible view: 0.5 px (pruned), 2 px (kept), never shown (kept), 50 px.
     views = np.zeros(pipeline.max_splats, np.uint32)
     views[:4] = [4, 4, 0, 2]
-    weight = np.zeros(pipeline.max_splats, np.int64)
-    weight[:4] = np.array([2.0, 8.0, 0.0, 100.0]) * FIXED_SCALE
+    fixed_format = fixed_point_format(pipeline.slang_session)
+    weight = np.zeros(pipeline.max_splats, fixed_format.dtype)
+    weight[:4] = np.array([2.0, 8.0, 0.0, 100.0]) * fixed_format.scale
     pipeline.buffers.densification.visibility_count.copy_from_numpy(views)
     pipeline.buffers.densification.blend_weight.copy_from_numpy(weight)
 
@@ -137,8 +146,12 @@ def test_removal_cost_matches_rendering_without_each_splat(backend: str) -> None
     pipeline.densify_stats.clear()
     for phase in range(16):
         accumulate_removal_cost(pipeline, phase, 1.0)
-    scores = pipeline.buffers.densification.blend_weight.to_numpy().view(np.int64).reshape(-1)[:3]
-    np.testing.assert_allclose(scores / 2**30, [*expected, 0], atol=1e-5, rtol=2e-4)
+    fixed_format = fixed_point_format(pipeline.slang_session)
+    scores = pipeline.buffers.densification.blend_weight.to_numpy().view(fixed_format.dtype).reshape(-1)[:3]
+    # Match upstream's separate int32 removal-score test: its scale is 2^14,
+    # versus 2^30 for int64, so pixelwise integer quantization is observable.
+    atol, rtol = (2e-2, 5e-3) if fixed_format.dtype is np.int32 else (1e-5, 2e-4)
+    np.testing.assert_allclose(scores / fixed_format.removal_cost_scale, [*expected, 0], atol=atol, rtol=rtol)
 
     stats = prune_by_removal_cost(pipeline, 2 / 3)
     assert stats == {"pre_count": 3, "target_count": 2, "final_count": 2, "unobserved_count": 1}

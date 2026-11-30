@@ -275,6 +275,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="graphics backend. Default is metal on Apple Silicon macOS and vulkan "
                          "elsewhere (pass --backend vulkan to keep Vulkan, including MoltenVK). "
                          "d3d12 is the Windows cross-check. Presets and training flags are unchanged.")
+    parser.add_argument("--fixed-point", choices=["auto", "int32", "int64"], default="auto",
+                    help="gradient accumulator format. auto preserves int64 on Metal and uses "
+                         "device support elsewhere. int32 selects the upstream 4096-scale "
+                         "fallback for an explicit performance/quality comparison; int64 uses "
+                         "the original 65536 scale. This does not change image resolution or steps.")
     parser.add_argument("--seed", type=int, default=0)
     _shared(parser, "mip_splatting")
     parser.add_argument("--mip-kernel-size", type=float, default=0.1,

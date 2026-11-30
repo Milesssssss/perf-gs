@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from _pipeline_testkit import TestPipeline
+
+from trainer.backend.compute.device import create_device
+from trainer.backend.compute.fixed_point import ETA_FIXED_SCALE, fixed_point_format
+from trainer.common.sh import pack_features_rest, unpack_features_rest
 from trainer.config.config import AdamLRs, AppearanceConfig, LossConfig
 from trainer.data.dataset import simple_camera
-from trainer.backend.compute.device import create_device
-from trainer.common.sh import pack_features_rest, unpack_features_rest
 
 BACKENDS = ["vulkan", "d3d12"]
 
@@ -424,10 +425,11 @@ def _force_clone_eta(p: TestPipeline, idx: int = 0) -> None:
     w(b.eta.components["n_high"], 10)
     w(b.eta.components["n_low"], 0)
     for key, val in (("max_x", 4.0), ("max_y", 2.0), ("max_z", 0.05)):
-        w(b.eta.components[key], int(val * 65536.0))
+        w(b.eta.components[key], int(val * ETA_FIXED_SCALE))
     w(b.densification.visibility_count, 1)
-    a = np.zeros(N, dtype=np.int64)
-    a[idx] = int(1.0 * 65536.0)
+    fixed_format = fixed_point_format(p.slang_session)
+    a = np.zeros(N, dtype=fixed_format.dtype)
+    a[idx] = int(fixed_format.scale)
     b.densification.grad_mean_2d_mag.copy_from_numpy(a)
 
 

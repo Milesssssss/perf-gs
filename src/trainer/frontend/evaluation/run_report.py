@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 import numpy as np
 from PIL import Image
 
+from trainer.backend.compute.fixed_point import fixed_point_format
 from trainer.backend.compute.metal_support import metal_probe_report
 from trainer.backend.memory.budget import allocated_bytes
 from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
@@ -31,7 +32,7 @@ FPS_WARMUP_FRAMES = 5
 
 
 
-def device_info(pipeline: "TrainingPipeline") -> dict:
+def device_info(pipeline: "TrainingPipeline", *, requested_fixed_point: str | None = None) -> dict:
 
     info: dict[str, Any] = {}
     try:
@@ -78,6 +79,25 @@ def device_info(pipeline: "TrainingPipeline") -> dict:
     # Only an executed GPU probe can certify this; a package version is not evidence.
     # Reading the cached result does not dispatch work or synchronize the device.
     info["metal_indirect"] = metal_probe_report(device)
+    info["fixed_point"] = None
+    try:
+        session = getattr(pipeline, "slang_session", None)
+        if session is not None:
+            options = getattr(getattr(session, "desc", None), "compiler_options", None)
+            if getattr(options, "defines", None) is None:
+                raise ValueError("Compiled shader session does not expose compiler defines")
+            fmt = fixed_point_format(session)
+            info["fixed_point"] = {
+                "requested": requested_fixed_point,
+                "dtype": fmt.name,
+                "buffer_dtype": fmt.buffer_dtype,
+                "scale": fmt.scale,
+                "bytes": np.dtype(fmt.dtype).itemsize,
+                "removal_cost_scale": fmt.removal_cost_scale,
+                "source": "compiled_shader_session",
+            }
+    except Exception as error:                             # noqa: BLE001
+        info["fixed_point_error"] = str(error)
     return info
 
 
@@ -336,7 +356,7 @@ def build_report(
         },
         "render": render,
         "memory": gpu_allocation(pipeline),
-        "device": device_info(pipeline),
+        "device": device_info(pipeline, requested_fixed_point=getattr(args, "fixed_point", "auto")),
         "scene": {
             "width": int(scene_context.width),
             "height": int(scene_context.height),
@@ -362,6 +382,7 @@ def build_report(
             "sample_mode": str(args.sample_mode),
             "lambda_ssim": float(args.lambda_ssim),
             "backend": str(args.backend),
+            "fixed_point": str(getattr(args, "fixed_point", "auto")),
             "flat_bucket_backward": bool(args.flat_bucket_backward),
             "backward_pixel_stride": int(args.backward_pixel_stride),
         },

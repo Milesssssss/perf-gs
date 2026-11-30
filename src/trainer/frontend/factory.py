@@ -11,6 +11,7 @@ from typing import Any
 import slangpy as spy
 
 from trainer.backend.compute.device import create_device, create_slang_session
+from trainer.backend.compute.fixed_point import fixed_point_shader_defines
 from trainer.backend.render.pipeline import TrainingPipeline
 from trainer.backend.render.stbn_table import pixels_per_tile
 from trainer.config.config import ShaderSpecialization
@@ -48,6 +49,7 @@ def create_training_device(args: argparse.Namespace) -> spy.Device:
         debug_names = bool(args.capture_external)
     device = create_device(
         backend=args.backend,
+        fixed_point=getattr(args, "fixed_point", "auto"),
         enable_debug=debug_names,
         shader_debug_info=args.profile_run,
         defines=shader_defines(shader_specialization(args)),
@@ -76,7 +78,7 @@ class SlangSessions:
         self._sessions = {frozenset(own.items()): device.slang_session}
 
     def session_for(self, spec: ShaderSpecialization) -> spy.SlangSession:
-        defines = shader_defines(spec) or {}
+        defines = {**fixed_point_shader_defines(self._device), **(shader_defines(spec) or {})}
         key = frozenset(defines.items())
         if key not in self._sessions:
             self._sessions[key] = create_slang_session(self._device, defines)

@@ -79,7 +79,7 @@ def test_failed_metal_probe_closes_device_and_prevents_training(monkeypatch) -> 
 
 @pytest.mark.parametrize("backend", ["vulkan", "d3d12"])
 def test_other_backends_do_not_run_the_metal_probe(monkeypatch, backend) -> None:
-    device = object()
+    device = SimpleNamespace(has_feature=lambda _feature: True, close=lambda: None)
     monkeypatch.setattr(device_module, "spy", SimpleNamespace(create_device=lambda **_kwargs: device))
     monkeypatch.setattr(device_module, "probe_metal_indirect",
                         lambda *_args: pytest.fail("non-Metal device was probed"))

@@ -11,21 +11,20 @@ planes, not GaussianBuffers or AdamState.
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
 import slangpy as spy
 
-from trainer.backend.memory.ndbuffer import make_ndbuffer
-
 from trainer.backend.compute.device import SHADERS_DIR, create_device
+from trainer.backend.compute.fixed_point import fixed_point_format
+from trainer.backend.memory.ndbuffer import make_ndbuffer
 
 BACKENDS = ["vulkan", "d3d12"]
 DISK_SHADER = SHADERS_DIR / "primitives" / "disk" / "vertical.slang"
 CHANNELS = 7
-FIXED_SCALE = 65536.0
 
 
 def _device(backend: str):
@@ -190,11 +189,12 @@ def test_disk_generic_adam_matches_numpy(backend: str) -> None:
     primitive_buffer = _primitive_buffer(device, rows)
     count_buffer = _buffer(device, "uint", (1,), np.array([count], dtype=np.uint32))
 
-    raw_gradients = np.zeros((CHANNELS, stride), dtype=np.int64)
+    fixed_format = fixed_point_format(device)
+    raw_gradients = np.zeros((CHANNELS, stride), dtype=fixed_format.dtype)
     for channel in range(CHANNELS):
         raw_gradients[channel, :count] = np.round(
-            (0.2 + channel * 0.1 + np.arange(count) * 0.05) * FIXED_SCALE).astype(np.int64)
-    gradient_buffer = _buffer(device, "int64_t", (CHANNELS * stride,), raw_gradients.reshape(-1))
+            (0.2 + channel * 0.1 + np.arange(count) * 0.05) * fixed_format.scale).astype(fixed_format.dtype)
+    gradient_buffer = _buffer(device, fixed_format.buffer_dtype, (CHANNELS * stride,), raw_gradients.reshape(-1))
     moment1 = _buffer(device, "float", (CHANNELS * stride,), np.zeros(CHANNELS * stride, np.float32))
     moment2 = _buffer(device, "float", (CHANNELS * stride,), np.zeros(CHANNELS * stride, np.float32))
     rates = np.array([1e-3, 1e-3, 3e-3, 2e-2, 5e-3, 5e-3, 5e-3], dtype=np.float32)
@@ -214,12 +214,12 @@ def test_disk_generic_adam_matches_numpy(backend: str) -> None:
     device.wait_for_idle()
 
     got = np.frombuffer(primitive_buffer.to_numpy().tobytes(), dtype=np.float32).reshape(-1, CHANNELS)[:count]
-    gradients = raw_gradients[:, :count].T.astype(np.float64) / FIXED_SCALE
+    gradients = raw_gradients[:, :count].T.astype(np.float64) / fixed_format.scale
     expected = rows.astype(np.float64).copy()
     m = 0.1 * gradients
     v = 0.001 * gradients * gradients
     expected -= rates * (m / 0.1) / (np.sqrt(v / 0.001) + 1e-8)
     np.testing.assert_allclose(got, expected, atol=2e-5, rtol=2e-5)
 
-    cleared = np.frombuffer(gradient_buffer.to_numpy().tobytes(), dtype=np.int64).reshape(CHANNELS, stride)
+    cleared = np.frombuffer(gradient_buffer.to_numpy().tobytes(), dtype=fixed_format.dtype).reshape(CHANNELS, stride)
     assert np.all(cleared[:, :count] == 0)

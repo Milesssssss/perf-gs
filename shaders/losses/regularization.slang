@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-// Opacity + scale regularization gradients (int64 fixed-point).
+// Opacity + scale regularization gradients (fixed-point).
 
 #include "../common/types.slang"
 #include "../common/math.slang"
@@ -13,10 +13,10 @@ void addRegularization(
     uint3 dtid: SV_DispatchThreadID,
     StructuredBuffer<Gaussian3D> gaussians,
     StructuredBuffer<uint> num_gaussians_counter,
-    RWStructuredBuffer<int64_t> grad_opacity,
-    RWStructuredBuffer<int64_t> grad_log_scale_x,
-    RWStructuredBuffer<int64_t> grad_log_scale_y,
-    RWStructuredBuffer<int64_t> grad_log_scale_z,
+    RWStructuredBuffer<fixed_t> grad_opacity,
+    RWStructuredBuffer<fixed_t> grad_log_scale_x,
+    RWStructuredBuffer<fixed_t> grad_log_scale_y,
+    RWStructuredBuffer<fixed_t> grad_log_scale_z,
     StructuredBuffer<uint> cluster_visible,
     uniform float w_opacity,
     uniform float w_scale)
