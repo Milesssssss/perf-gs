@@ -115,6 +115,9 @@ def test_automatic_quality_plus_requires_plateau_and_preserves_different_step_co
     assert result["baseline_iters_completed"] == 12_000
     assert result["current_iters_completed"] == 10_000
     assert "do not isolate backend speed" in result["note"]
+    assessment = bench.performance_assessment(result)
+    assert assessment["status"] == "not_validated"
+    assert assessment["validated"] is False
 
 
 def test_dry_run_does_not_load_a_gpu_or_spawn_a_process(tmp_path, monkeypatch, capsys):
@@ -203,7 +206,45 @@ def test_runner_preserves_raw_report_and_package_provenance_without_using_proces
     assert saved["process_elapsed_s"] == 999.0
     assert saved["run_report"] == report
     assert saved["environment"] == provenance
-    assert saved["acceptance_passed"] is True
+    assert saved["schema"] == "perf-gs.metal-benchmark.v2"
+    assert saved["functional_acceptance_passed"] is True
+    assert "acceptance_passed" not in saved
+    assert saved["performance_acceptance"]["status"] == "not_evaluated"
+    assert saved["performance_acceptance"]["validated"] is False
+
+
+@pytest.mark.parametrize("wall_s,status", [(460.37, "observed_regression"), (400.0, "not_validated")])
+def test_single_pair_never_passes_performance_acceptance(report, tmp_path, monkeypatch, capsys, wall_s, status):
+    monkeypatch.setattr(bench, "ROOT", tmp_path)
+    (tmp_path / "room").mkdir()
+    report["iters_requested"] = report["iters_completed"] = 3000
+    baseline = deepcopy(report)
+    baseline["timing"]["train_wall_s"] = 410.64
+    baseline_path = tmp_path / "baseline_v1.json"
+    baseline_path.write_text(json.dumps({"schema": "perf-gs.metal-benchmark.v1",
+                                        "acceptance_passed": True, "run_report": baseline}))
+    report["timing"]["train_wall_s"] = wall_s
+    monkeypatch.setattr(bench, "collect_environment", lambda *a: {})
+    monkeypatch.setattr(bench, "git_state", dict)
+
+    def fake_training(command, env, console):
+        (console.parent / "run_report.json").write_text(json.dumps(report))
+        return 0, 999.0
+
+    monkeypatch.setattr(bench, "run_training", fake_training)
+    assert bench.main(["--scene", str(tmp_path / "room"), "--run-name", "paired",
+                       "--iters", "3000", "--baseline", str(baseline_path)]) == 0
+    saved = json.loads((tmp_path / "outputs/train/paired/metal_benchmark.json").read_text())
+    assert saved["functional_acceptance_passed"] is True
+    assert "acceptance_passed" not in saved
+    performance = saved["performance_acceptance"]
+    assert performance["status"] == status
+    assert performance["validated"] is False
+    assert performance["train_wall_change_percent"] == pytest.approx(100 * (wall_s / 410.64 - 1))
+    if status == "observed_regression":
+        assert performance["train_wall_change_percent"] == pytest.approx(12.1103643094)
+    assert "does not verify identical runtimes" in performance["note"]
+    assert f"Performance acceptance: {status} (validated: false)" in capsys.readouterr().out
 
 
 def test_unverified_run_is_recorded_but_fails_acceptance(report, tmp_path, monkeypatch):
@@ -220,7 +261,8 @@ def test_unverified_run_is_recorded_but_fails_acceptance(report, tmp_path, monke
     monkeypatch.setattr(bench, "run_training", fake_training)
     assert bench.main(["--scene", str(tmp_path / "room"), "--run-name", "unverified"]) == 1
     result = json.loads((tmp_path / "outputs/train/unverified/metal_benchmark.json").read_text())
-    assert result["acceptance_passed"] is False
+    assert result["functional_acceptance_passed"] is False
+    assert result["performance_acceptance"]["validated"] is False
     assert result["summary"]["metal_indirect"]["status"] == "unverified"
 
 

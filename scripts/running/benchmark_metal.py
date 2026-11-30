@@ -11,6 +11,10 @@ Examples (run in the environment installed by scripts/setup_metal.py):
 The default is a 300-step Balanced smoke test, not a full-quality result. Timing
 comes from the trainer's frozen train_wall_s, never from package installation or
 the subprocess clock. The original run_report.json and console log are retained.
+
+Schema v2 replaces v1's acceptance_passed with functional_acceptance_passed;
+the exit code still reports functional checks, never a validated speedup. Raw
+run reports and v1 benchmark records remain accepted as baselines.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA = "perf-gs.metal-benchmark.v1"
+SCHEMA = "perf-gs.metal-benchmark.v2"
 PRESETS = ("ultrafast", "balanced", "quality", "quality+")
 
 # Output, observation and backend choices are recorded separately. Remaining
@@ -231,6 +235,24 @@ def compare_reports(current: dict, baseline: dict) -> dict:
     }
 
 
+def performance_assessment(comparison: dict | None) -> dict:
+    """Describe one observed pair without certifying performance or its cause."""
+    if comparison is None:
+        return {"status": "not_evaluated", "validated": False,
+                "note": "No comparable baseline was evaluated. Functional acceptance does not validate performance."}
+    change_pct = 100 * (comparison["current_train_wall_s"] / comparison["baseline_train_wall_s"] - 1)
+    same_steps = comparison["current_iters_completed"] == comparison["baseline_iters_completed"]
+    return {
+        "status": "observed_regression" if same_steps and change_pct > 0 else "not_validated",
+        "validated": False,
+        "train_wall_change_percent": change_pct,
+        "note": ("Single paired observation only; no speedup or causal explanation is validated. "
+                 "Recipe matching does not verify identical runtimes or hardware. "
+                 + ("Positive change means the measured training loop was slower."
+                    if same_steps else "Completed step counts differ, so total times do not isolate backend speed.")),
+    }
+
+
 _ENVIRONMENT_CODE = r'''
 import hashlib
 import importlib.metadata as metadata
@@ -361,7 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     result = {"schema": SCHEMA, "created_utc": datetime.now(timezone.utc).isoformat(),
               "git": source, "environment": provenance, "command": command,
               "raw_report_path": str(report_path), "console_log_path": str(console),
-              "process_elapsed_s": elapsed, "returncode": code}
+              "process_elapsed_s": elapsed, "returncode": code,
+              "performance_acceptance": performance_assessment(None)}
     try:
         if code:
             raise ValueError(f"Trainer exited with status {code}; see {console}")
@@ -371,18 +394,22 @@ def main(argv: list[str] | None = None) -> int:
         if baseline is not None:
             result["comparison"] = compare_reports(report, baseline)
             result["comparison"]["baseline_path"] = str(args.baseline.resolve())
+            result["performance_acceptance"] = performance_assessment(result["comparison"])
         if not result["summary"]["metal_indirect"]["native_verified"]:
-            raise ValueError("Native Metal indirect was not verified in the run report; this is not a passing acceptance run")
-        result["acceptance_passed"] = True
+            raise ValueError("Native Metal indirect was not verified in the run report; functional acceptance failed")
+        result["functional_acceptance_passed"] = True
     except (OSError, ValueError, KeyError, TypeError) as error:
-        result["acceptance_passed"] = False
+        result["functional_acceptance_passed"] = False
         result["error"] = str(error)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)
         handle.write("\n")
     print(f"Benchmark record: {output}")
-    if result["acceptance_passed"]:
+    performance = result["performance_acceptance"]
+    print(f"Performance acceptance: {performance['status']} (validated: false)")
+    print(performance["note"])
+    if result["functional_acceptance_passed"]:
         summary = result["summary"]
         print(f"{summary['purpose']}: {summary['timing']['train_wall_s']:.3f} s / "
               f"{summary['iters_completed']} steps = {summary['timing']['ms_per_step']:.3f} ms/step")

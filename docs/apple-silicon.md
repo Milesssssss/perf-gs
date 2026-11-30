@@ -4,6 +4,33 @@ Apple Silicon selects native Metal. Training keeps the same presets, loss,
 densification, Adam schedule and Quality+ stopping rule as the other backends.
 The 64-bit fixed-point accumulators keep their original scale and range.
 
+## Performance acceptance: not passed
+
+The owner reported this single Garden / Balanced M5 comparison for PR #3:
+
+| Measurement | `81ec003` | `3988f0c` baseline | Difference |
+| --- | ---: | ---: | ---: |
+| Training loop | 460.37 s | 410.64 s | +49.73 s (+12.1%) |
+| Graphdeco PSNR | 27.315 dB | 27.321 dB | -0.006 dB |
+| Graphdeco SSIM | 0.85593 | 0.85588 | +0.00005 |
+| VGG LPIPS | 0.13042 | 0.13063 | -0.00021 |
+| Reported final splats | 2.32M | 2.32M | +6,897 |
+| Reported VRAM | 2.50 GiB | 2.50 GiB | 0 |
+
+This is owner-supplied evidence, not a run performed on this development host.
+Both runs used the existing `venv-slangpy-main`; the PR's pinned runtime was not
+used. Its native Metal probe passed, but the exact runtime revision and baseline
+replay-selection log were not supplied. The result establishes no speedup for the
+tested branch. A single pair does not identify the cause of the time difference.
+
+The conditional low/high-word atomic optimization introduced in `81ec003` has
+been withdrawn. The production `atomicAddFixed` function is restored to the
+baseline's unconditional two-word update. It was the only existing training
+shader function changed by that commit. This rollback isolates an unmeasured
+optimization; it does not prove that the optimization caused the reported 12.1%
+regression, or that the rollback has recovered the time. PR #3 remains a draft
+pending target-machine performance validation.
+
 ## Install the GPU-driven runtime
 
 From this fork's checkout, on an Apple Silicon Mac with Python 3.10+ and Xcode:
@@ -59,6 +86,12 @@ three dispatch counts to the CPU, and then issued a direct dispatch. The default
 Mip-NeRF 360 path could do this roughly 17 times per ordinary training step, with
 additional waits during growth and evaluation.
 
+That explanation applies only when the old replay path was actually selected.
+On a runtime where `3988f0c` already recorded native indirect dispatches, removing
+the replay implementation does not remove 17 GPU waits from each step: those waits
+were absent. The startup probe and dependency manifest are capability/provenance
+checks, not evidence of a scene-level speed improvement.
+
 That CPU-replay path is removed. Training indirect dispatches stay in their original
 command buffer. Device initialization runs one probe: the GPU writes arguments,
 two chained indirect kernels consume them, and one final readback checks the output.
@@ -75,10 +108,9 @@ The successful result is cached per device and recorded in
 The probe's single submission/readback is outside training. It verifies functionality,
 not scene-level speed or quality.
 
-The 64-bit atomic emulation also skips no-op word updates. A zero low word cannot
-carry; a zero high-word increment need not be atomically added. Nonzero carries,
-negative values, fixed-point precision and the final integer sum are preserved.
-This reduces unnecessary atomics without switching to a lower-precision accumulator.
+The 64-bit atomic emulation retains the baseline's unconditional low/high-word
+updates. Fewer source-level atomic calls are not by themselves evidence of faster
+GPU execution; lane-dependent branches and compiler lowering also need measurement.
 
 ## Measure the same workload
 
@@ -100,9 +132,21 @@ loading, final scoring and export are not reported as training time. `--baseline
 accepts an earlier benchmark JSON or run report; incompatible scene, preset, seed,
 iteration policy or resolution is rejected instead of publishing a misleading speedup.
 
-For diagnosis, the trainer's `--stage-timing-every` can collect GPU stage timings
-when the runtime supports timestamp queries. `--profile-run` forces the Nsight/Vulkan
-path and must not be used to profile native Metal.
+Benchmark schema v2 names the execution/probe result `functional_acceptance_passed`.
+It reports `performance_acceptance` separately: a slower equal-step pair is an
+`observed_regression`, while a single faster run remains `not_validated`. Functional
+success and the process exit code never certify a speedup. Matching recipe fields
+does not establish identical runtimes or hardware. Raw reports and v1 benchmark
+records are still accepted as baselines.
+
+`--stage-timing-every` depends on working RHI timestamp queries. The pinned RHI's
+Metal timestamp write is a no-op and its query-result methods return unavailable
+([command implementation](https://github.com/shader-slang/slang-rhi/blob/0653505e34335e80871338756e0ae3a370df16fd/src/metal/metal-command.cpp),
+[query implementation](https://github.com/shader-slang/slang-rhi/blob/0653505e34335e80871338756e0ae3a370df16fd/src/metal/metal-query.cpp)).
+Do not use that flag to claim GPU-stage attribution on this runtime: it can add
+queue drains and then fail to read timings. The indirect-dispatch probe does not
+validate timestamp support. `--profile-run` forces the Nsight/Vulkan path and must
+not be used to profile native Metal.
 
 ## Evidence and limits
 
@@ -111,7 +155,8 @@ The owner reported an M5 / Metal, seed-42, nine-scene Mip-NeRF 360 baseline at
 Quality 506.51 s / 27.889 dB, and Quality+ 1842.36 s / 28.223 dB (18,163 mean steps).
 These are per-scene means from the supplied table. Its runtime build and stage
 timings were not supplied, so the table alone does not establish whether CPU replay
-was active. This patch claims no measured after-change M5 speedup.
+was active. The later Garden comparison above reports a regression for `81ec003`;
+the rollback has not yet been timed on M5. No after-change M5 speedup is claimed.
 
 CPU tests cover indirect-command loss, recording without mid-step readback, probe
 caching and reporting, setup plans, benchmark comparison contracts, and signed/carry

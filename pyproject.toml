@@ -12,7 +12,8 @@ requires-python = ">=3.10"
 license = {file = "LICENSE"}
 dependencies = [
     # Unpinned so existing Vulkan/D3D12 environments keep resolving slangpy.
-    # Apple Silicon should install slangpy==0.42.0 (Slang 2026.5.2). See docs/apple-silicon.md.
+    # Apple Silicon requires verified native indirect dispatch. See scripts/setup_metal.py
+    # and docs/apple-silicon.md; a passing probe is not a performance result.
     "slangpy",
     "numpy",
     # Dataset decode path (trainer.data.colmap.load_colmap_image). The HEADLESS
