@@ -36,7 +36,7 @@ Sparse pixel supervision with NVIDIA’s spatiotemporal blue-noise masks require
 
 ## Training
 
-The trainer opens its viewer by default. Use `--no-viewer` for headless training, or `--wait-for-viewer` to inspect the initial Gaussians before starting. Vulkan is the default backend except on Apple Silicon, where the default is Metal. On Windows, select D3D12 with `--backend d3d12`. Pass `--backend vulkan` or `--backend metal` to override the default. [Apple Silicon setup](apple-silicon.md)
+The trainer opens its viewer by default. Use `--no-viewer` for headless training, or `--wait-for-viewer` to inspect the initial Gaussians before starting. Vulkan is the default backend except on Apple Silicon, where the default is Metal. On Windows, select D3D12 with `--backend d3d12`. Pass `--backend vulkan` or `--backend metal` to override the default. Metal verifies native GPU indirect dispatch before loading a scene; unsupported runtimes fail with a setup command instead of replaying every indirect launch through the CPU. [Apple Silicon setup](apple-silicon.md)
 
 During optimization the viewer presents at up to 15 frames per second so training can use the same GPU. Pausing the run or viewing the completed model restores the viewer’s normal refresh rate.
 

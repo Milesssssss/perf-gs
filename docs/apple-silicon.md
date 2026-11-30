@@ -1,83 +1,127 @@
 # Apple Silicon (Metal)
 
-The trainer's shaders stay in Slang. On Apple Silicon, Slang targets Metal through slangpy's Metal device (`--backend metal`). The training loop, presets, densification, Adam, loss, and stop rule are the same code as the Vulkan and D3D12 runs.
+Apple Silicon selects native Metal. Training keeps the same presets, loss,
+densification, Adam schedule and Quality+ stopping rule as the other backends.
+The 64-bit fixed-point accumulators keep their original scale and range.
 
-## What is selected
+## Install the GPU-driven runtime
 
-| Host | Default `--backend` |
-| --- | --- |
-| Apple Silicon macOS (`arm64`) | `metal` |
-| Intel Mac, Linux, Windows | `vulkan` |
-
-An explicit `--backend vulkan`, `--backend d3d12`, or `--backend metal` always wins. Preset flags do not change: `--preset ultrafast`, `balanced`, `quality`, and `quality+` keep their official meaning. For Quality+, `--iters 0` (the preset default) still trains until the training-view PSNR plateau, and a positive `--iters N` is still a fixed step budget that stops with `iteration_limit`.
-
-`--profile-run` is the Nsight Graphics capture path and still forces Vulkan. It is not a Metal training mode.
-
-## Install
-
-The Metal sources were checked with **Slang 2026.5.2**, which ships in **slangpy 0.42.0**. That release publishes macOS wheels for Python 3.9–3.13 tagged `macosx_15_0_arm64`, so the known-good stack is:
-
-- Apple Silicon Mac
-- macOS 15 or newer (the wheel tag)
-- Python 3.11 (same minor version as the published Linux runs; 3.12 also has a wheel)
-- Xcode Command Line Tools, which provide Apple's `metal` compiler (`xcode-select --install`)
-
-From the repository root:
+From this fork's checkout, on an Apple Silicon Mac with Python 3.10+ and Xcode:
 
 ```sh
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e ".[dev]" "slangpy==0.42.0"
+python3 scripts/setup_metal.py
 ```
 
-`slangpy==0.42.0` is pinned on purpose. A newer slangpy may retarget Metal differently; the trainer prints a warning on macOS when the installed slangpy is not 0.42.0.
+The installer creates a separate `.venv-metal-fast`, builds a pinned SlangPy
+source revision, verifies its Slang-RHI submodule, installs this checkout, and
+executes a real Metal indirect-dispatch probe. The previous training environment
+is left intact. `--dry-run` shows the exact plan without changing anything.
+
+| Component | Fixed revision |
+| --- | --- |
+| SlangPy | `a405fcb6b8f6162c1f6983250eb1f8b20e1e8032` |
+| Its Slang-RHI submodule | `0653505e34335e80871338756e0ae3a370df16fd` |
+
+This RHI includes native Metal indirect compute dispatch
+([#800](https://github.com/shader-slang/slang-rhi/pull/800)) and compute-encoder reuse
+across consecutive passes ([#966](https://github.com/shader-slang/slang-rhi/pull/966)).
+The compiler is the one selected by the pinned SlangPy build, not the old
+Slang 2026.5.2 compiler bundled with SlangPy 0.42.0.
+
+The script checks the local developer tools; it does not install Homebrew or change
+system Xcode selection. If Apple's `metal` compiler is missing, install the Metal
+toolchain for the selected Xcode before retrying. Compilation and downloads happen
+once, outside training measurements.
 
 ## Train
 
-The same commands as the other backends. Metal is the default on this machine, so it does not need to be repeated:
+Use the new interpreter explicitly:
 
 ```sh
-python -m trainer.frontend.app --scene datasets/tandt/truck --no-viewer --save-ply
-python -m trainer.frontend.app --scene datasets/360_v2/room --preset quality+ --no-viewer --save-ply
-python -m trainer.frontend.app --hub
+.venv-metal-fast/bin/python -m trainer.frontend.app \
+  --scene datasets/tandt/truck --backend metal --no-viewer --save-ply
 ```
 
-`--save-ply` still writes `outputs/train/<run-name>/output.ply`. `--run-name`, `--downsample`, and the indoor default (downsample 2 for indoor Mip-NeRF 360 scenes, 4 otherwise) are unchanged. The interactive hub uses the same device selection. `scripts/debug/view_ply.py` does too.
+Balanced defaults to 3,000 steps and Quality to 3,500. Quality+ continues until its
+training-view PSNR plateau unless a positive `--iters` supplies a limit. Custom
+captures keep native resolution by default; recognized Mip-NeRF 360 scenes keep
+the benchmark resolutions. Set `--downsample` explicitly for a performance comparison.
 
-To force Vulkan (MoltenVK) on a Mac that has it:
+Explicit `--backend` wins over automatic selection. Windows and Linux still default
+to Vulkan. This native Metal fork is separate from the upstream MoltenVK/int32 port;
+passing `--backend vulkan` on a Mac does not install that upstream port.
+
+## Why the old compatibility path was slow
+
+SlangPy 0.42.0 accepted Metal indirect commands but did not execute them. The old
+compatibility code submitted the partial command buffer, waited for the GPU, read
+three dispatch counts to the CPU, and then issued a direct dispatch. The default
+Mip-NeRF 360 path could do this roughly 17 times per ordinary training step, with
+additional waits during growth and evaluation.
+
+That CPU-replay path is removed. Training indirect dispatches stay in their original
+command buffer. Device initialization runs one probe: the GPU writes arguments,
+two chained indirect kernels consume them, and one final readback checks the output.
+The probe covers nonzero argument offsets and pipeline changes. Unsupported runtimes
+fail before scene loading with a setup command. A package version or an exported
+symbol is not treated as proof that dispatch actually works.
 
 ```sh
-python -m trainer.frontend.app --scene datasets/tandt/truck --backend vulkan --no-viewer --save-ply
+.venv-metal-fast/bin/python -m trainer.backend.compute.metal_support --json
 ```
 
-## What Metal changes inside the shaders
+The successful result is cached per device and recorded in
+`run_report.json` under `device.metal_indirect`. Reporting it does no GPU work.
+The probe's single submission/readback is outside training. It verifies functionality,
+not scene-level speed or quality.
 
-The Slang sources are shared. Two lowering details exist only so those sources compile to Metal and keep the same integer results:
+The 64-bit atomic emulation also skips no-op word updates. A zero low word cannot
+carry; a zero high-word increment need not be atomically added. Nonzero carries,
+negative values, fixed-point precision and the final integer sum are preserved.
+This reduces unnecessary atomics without switching to a lower-precision accumulator.
 
-- Gradient accumulators stay int64 fixed-point. Vulkan and D3D12 still use one 64-bit `InterlockedAdd`. Metal has no 64-bit atomic add on any Apple GPU, so Metal adds the same two's-complement value as two little-endian 32-bit atomics plus the carry from the low half. Integer addition does not depend on order, and no kernel reads an accumulator it is still updating.
-- `WavePrefixCountBits` is not available in Slang's Metal compute target. The structure-densify reservation uses it. Metal builds the same exclusive popcount from `WaveActiveBallot` (lane 0 is the low bit). Vulkan and D3D12 still call `WavePrefixCountBits`. That kernel also keeps every lane in the simdgroup alive until the wave ops, because Metal simdgroup instructions are undefined if a lane has already returned. Lanes past the live splat count contribute "not selected" and zero growth, which is what an inactive lane contributed before.
-- Kernels that use wave builtins cannot take loose `uniform` scalars. Slang 2026.5.2 then emits those scalars as a by-value struct on the Metal kernel, and Apple's `metal` compiler rejects it (`uint` cannot be used in a struct of resources). The radix sort (`upsweep`, `scan`, `downsweep`), per-splat backward, 3D mip filter, and structure-densify decision pass the same numbers in a `ConstantBuffer`, which Slang emits as `constant T* [[buffer(N)]]`. Vulkan and D3D12 receive that same constant buffer through slangpy. Kernels that do not use wave ops still use ordinary uniforms.
-- slangpy 0.42.0's Metal command recorder accepts `dispatchComputeIndirect` and then ignores it (`IComputePassEncoder::dispatchComputeIndirect is not supported`). Every indirect launch in the trainer goes through one helper. On that 0.42.0 wheel the helper submits the work that wrote the three group counts, reads those counts, and dispatches the same kernel with the same group counts. A source build of slangpy main that includes slang-rhi's Metal `dispatchComputeIndirect` (PR #800) uses the hardware path and skips the CPU readback. Vulkan and D3D12 always use hardware indirect commands. Official 0.43.1 wheels pin an older slang-rhi without that Metal implementation; do not use them for Metal training.
+## Measure the same workload
 
-Apple GPUs use 32-wide simdgroups, which matches the rasterizer's 32-splat bucket. The 64-lane backward path is unchanged and simply does not split a bucket on these GPUs.
-
-## Checks that do not need a Mac
-
-With the Slang compiler that matches slangpy 0.42.0 (`slangc` on `PATH`, or `SLANGC=/path/to/slangc`):
+Start with a short headless check:
 
 ```sh
-python -m pytest -q tests/test_backend_select.py tests/test_fixed_atomic.py tests/test_metal_shaders.py tests/test_cli_defaults.py
+.venv-metal-fast/bin/python scripts/running/benchmark_metal.py \
+  --scene datasets/tandt/truck --preset balanced --iters 300 --downsample 2
 ```
 
-`tests/test_metal_shaders.py` compiles every compute entry to Metal (balanced/quality defines, the ultrafast STBN define, and the optional splat-kernel / strided-backward defines) and to SPIR-V. It fails if Metal emits a 64-bit atomic or a buffer binding above slot 30. GPU tests still skip when their device is missing, including Metal on a machine with no Metal runtime.
+A 300-step run is a smoke check, not a full-quality benchmark. Use `--iters 3000` for
+Balanced, `--preset quality --iters 3500` for Quality, or `--preset quality+ --iters 0`
+for automatic Quality+. The latter can stop at different step counts across runs.
 
-## Not yet run on a Mac
+The tool records the training-loop time from `run_report.json`, actual steps,
+resolution and split, model size, quality fields, dependency provenance, and the
+executed Metal probe result. Missing quality measurements remain missing. Installation,
+loading, final scoring and export are not reported as training time. `--baseline`
+accepts an earlier benchmark JSON or run report; incompatible scene, preset, seed,
+iteration policy or resolution is rejected instead of publishing a misleading speedup.
 
-This port was not trained on Apple hardware. Before trusting a quality number:
+For diagnosis, the trainer's `--stage-timing-every` can collect GPU stage timings
+when the runtime supports timestamp queries. `--profile-run` forces the Nsight/Vulkan
+path and must not be used to profile native Metal.
 
-- slangpy will ask Apple's `metal` compiler to turn the generated MSL into a metallib. The known rejection (a by-value uniform struct on wave kernels, including radix-sort `upsweep`) is fixed in the generated MSL: those uniforms are `constant T* [[buffer(N)]]`. Apple's compiler was not run in this environment, so a short training step is still the confirmation.
-- A short real scene (`--preset balanced --iters` a few hundred, `--no-viewer --save-ply`) is the first useful check that indirect dispatch, read-write textures, and the int64 emulation run.
-- Held-out PSNR against a Vulkan run of the same scene, seed, and preset is the check that the sums match in practice. Nothing here replaces that.
-- The hub window and `view_ply.py` use slangpy's Metal surface. That path is in the macOS slangpy 0.42.0 library and was not opened here.
-- There is no DXGI memory budget on macOS, so `--vram-budget-gib 0` does not clamp `--max-splats` from an OS query. Pass a budget if you need one.
+## Evidence and limits
+
+The owner reported an M5 / Metal, seed-42, nine-scene Mip-NeRF 360 baseline at
+`3988f0c`: Ultrafast 239.02 s / 27.208 dB, Balanced 433.23 s / 27.447 dB,
+Quality 506.51 s / 27.889 dB, and Quality+ 1842.36 s / 28.223 dB (18,163 mean steps).
+These are per-scene means from the supplied table. Its runtime build and stage
+timings were not supplied, so the table alone does not establish whether CPU replay
+was active. This patch claims no measured after-change M5 speedup.
+
+CPU tests cover indirect-command loss, recording without mid-step readback, probe
+caching and reporting, setup plans, benchmark comparison contracts, and signed/carry
+arithmetic. Shader-source checks can run without a Mac:
+
+```sh
+python -m pytest -q tests/test_fixed_atomic.py tests/test_metal_indirect.py
+SLANGC=/path/to/slangc python -m pytest -q tests/test_metal_shaders.py
+```
+
+These do not replace Apple's Metal compilation or same-machine scene-level timing
+and held-out quality checks. The installer performs the GPU probe on the target Mac;
+the benchmark command performs the scene-level check.

@@ -7,16 +7,15 @@ from __future__ import annotations
 
 import platform
 import sys
-from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
 
 import slangpy as spy
 
+from trainer.backend.compute.metal_support import probe_metal_indirect
+
 Backend = Literal["vulkan", "d3d12", "metal"]
-# Slang 2026.5.2, the compiler shipped in this wheel, is what the Metal sources were checked against.
-METAL_SLANGPY_VERSION = "0.42.0"
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 SHADERS_DIR = Path(str(files("trainer").joinpath("shaders")))
@@ -40,30 +39,6 @@ def default_backend() -> Backend:
     return "metal" if apple_silicon() else "vulkan"
 
 
-def _warn_metal_slangpy_version() -> None:
-    try:
-        installed = version("slangpy")
-    except PackageNotFoundError:
-        return
-    # 0.42.0 is the known-good published wheel (Metal indirect is CPU-replayed).
-    # A source-built 0.43.0 that bundles slang-rhi PR #800 uses hardware indirect.
-    # Official 0.43.1 wheels pin an older slang-rhi without that Metal implementation.
-    if installed in (METAL_SLANGPY_VERSION, "0.43.0"):
-        return
-    if installed == "0.43.1":
-        print(
-            "warning: official slangpy 0.43.1 wheels pin a slang-rhi without Metal "
-            "dispatchComputeIndirect; use 0.42.0 or a source build of slangpy main",
-            file=sys.stderr,
-        )
-        return
-    print(
-        f"warning: the Metal backend was checked with slangpy {METAL_SLANGPY_VERSION} "
-        f"(Slang 2026.5.2) and a source-built 0.43.0; this environment has slangpy {installed}",
-        file=sys.stderr,
-    )
-
-
 def create_device(
     backend: Backend | None = None,
     enable_debug: bool = False,
@@ -75,35 +50,40 @@ def create_device(
     ``backend`` defaults to Metal on Apple Silicon and Vulkan elsewhere.
     ``shader_debug_info`` adds source-line mapping for Nsight without lowering optimization;
     ``defines`` are preprocessor macros injected into every shader compile.
+    Metal devices must pass a real GPU indirect-dispatch probe before returning.
     """
     if backend is None:
         backend = default_backend()
     if backend not in _BACKEND_MAP:
         raise ValueError(f"unknown backend {backend!r}; expected one of {list(_BACKEND_MAP)}")
-    if backend == "metal" and sys.platform == "darwin":
-        _warn_metal_slangpy_version()
-
     if not shader_debug_info and not defines:
-        return spy.create_device(
+        device = spy.create_device(
             type=_BACKEND_MAP[backend],
             enable_debug_layers=enable_debug,
             include_paths=[SHADERS_DIR],
         )
-
-    # spy.create_device() hides compiler_options; replicate its include paths and hot reload.
-    compiler_options: dict = {
-        "include_paths": [spy.SHADER_PATH, str(SHADERS_DIR)],
-    }
-    if shader_debug_info:
-        compiler_options["debug_info"] = spy.SlangDebugInfoLevel.standard
-    if defines:
-        compiler_options["defines"] = dict(defines)
-    return spy.Device(
-        type=_BACKEND_MAP[backend],
-        enable_debug_layers=enable_debug,
-        enable_hot_reload=True,
-        compiler_options=compiler_options,
-    )
+    else:
+        # spy.create_device() hides compiler_options; replicate its include paths and hot reload.
+        compiler_options: dict = {
+            "include_paths": [spy.SHADER_PATH, str(SHADERS_DIR)],
+        }
+        if shader_debug_info:
+            compiler_options["debug_info"] = spy.SlangDebugInfoLevel.standard
+        if defines:
+            compiler_options["defines"] = dict(defines)
+        device = spy.Device(
+            type=_BACKEND_MAP[backend],
+            enable_debug_layers=enable_debug,
+            enable_hot_reload=True,
+            compiler_options=compiler_options,
+        )
+    if backend == "metal":
+        try:
+            probe_metal_indirect(device, SHADERS_DIR)
+        except BaseException:
+            device.close()
+            raise
+    return device
 
 
 def create_slang_session(device: spy.Device, defines: dict[str, str] | None) -> spy.SlangSession:

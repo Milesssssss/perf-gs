@@ -53,7 +53,7 @@ Python picks a training camera, sets the learning rates and decides when to grow
 
 A *primitive* supplies its projection, its coverage at a pixel, and its color. The *compositor* takes care of blending it over what's behind it. With Slang.D we can mark the projection and coverage functions as differentiable. Change the math in one of those functions and Slang generates its derivatives from the same source. For performance reasons, we still need to write the outer shell's backward passes ourselves. There's a small disk primitive in the tests that uses the same forward blend loop with its own coverage function. [Primitive interfaces](https://github.com/electronicarts/perf-gs/blob/HEAD/shaders/core/interfaces.slang) - [Disk primitive test](https://github.com/electronicarts/perf-gs/blob/HEAD/tests/test_disk_primitive.py)
 
-Vulkan is the cross-platform target. D3D12 on Windows uses the same shader sources. Apple Silicon macOS selects Metal and compiles the same Slang sources; see [Apple Silicon](docs/apple-silicon.md). Training has no CUDA or PyTorch dependency. One detail that mattered across vendors was wave size. We've run Vulkan training on Windows with the Nvidia RTX 4080, Nvidia RTX 4090 and AMD Radeon RX 7900 XT. Linux remains unverified. A Metal training run on Apple hardware has not been scored against those results.
+Vulkan is the cross-platform target. D3D12 on Windows uses the same shader sources. Apple Silicon macOS selects Metal and compiles the same Slang sources; use the [pinned Metal setup and benchmark](docs/apple-silicon.md). Training has no CUDA or PyTorch dependency. One detail that mattered across vendors was wave size. We've run Vulkan training on Windows with the Nvidia RTX 4080, Nvidia RTX 4090 and AMD Radeon RX 7900 XT. Linux remains unverified. An owner-reported M5 baseline and the current performance-validation limits are recorded in the Apple Silicon notes.
 
 <a name="where-the-first-splats-come-from"></a>
 
@@ -124,12 +124,20 @@ This runs Quality's 3,500 steps and continues with the model it just trained. Th
 
 ## Requirements
 
-- **OS and Python.** Python 3.10+. Tested on Windows 11. Linux is unverified. Apple Silicon macOS uses the Metal backend ([install and launch](docs/apple-silicon.md)); that path was not trained end to end in the published results.
+- **OS and Python.** Python 3.10+. Tested on Windows 11. Linux is unverified. Apple Silicon macOS uses the Metal backend and requires working hardware indirect compute dispatch ([install and verify](docs/apple-silicon.md)).
 - **GPU.** Tested on the AMD Radeon RX 7900 XT (20 GB), NVIDIA RTX 4080 (16 GB) and RTX 4090 (24 GB). The rasterizer supports 32- and 64-lane waves and uses 64-bit integer buffer atomics through Vulkan (default) or Direct3D 12 (Windows). On Metal the same int64 accumulators are updated with 32-bit atomics so the integer sum is unchanged. Apple Silicon GPUs are 32-lane.
 - **VRAM.** Balanced used 2.72-2.90 GiB at loop end on the tested NVIDIA cards and 2.76-2.95 GiB on the RX 7900 XT. Peak and viewer usage can be higher. [GPU memory measurements](docs/benchmarks.md)
 
 ## Quickstart
 Perf-gs was designed to be extremely simple to setup and install.
+
+**Apple Silicon:** from this fork's checkout, run `python3 scripts/setup_metal.py`.
+It builds the pinned runtime in `.venv-metal-fast` and verifies GPU indirect dispatch.
+Then use `.venv-metal-fast/bin/python` to run the trainer. Start with the
+[short headless validation command](docs/apple-silicon.md#measure-the-same-workload).
+The older SlangPy 0.42.0 CPU-replay path is no longer used for Metal training.
+
+**Windows:**
 
 1. Get **perf-gs.** You can:
 

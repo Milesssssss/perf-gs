@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "slangpy_repository": "https://github.com/shader-slang/slangpy.git",
+  "slangpy_commit": "a405fcb6b8f6162c1f6983250eb1f8b20e1e8032",
+  "slang_rhi_commit": "0653505e34335e80871338756e0ae3a370df16fd",
+  "slang_compiler_version": "2026.20",
+  "required_rhi_commits": {
+    "metal_indirect_dispatch_pr_800": "d8c609ef95e617ee68cb16f48c2850ee1d07c941",
+    "metal_compute_encoder_reuse_pr_966": "8051d900507997a74bb5a4e706f1f90b35bf4654"
+  },
+  "source_notes": [
+    "The SlangPy commit already pins this slang-rhi commit; do not replace the submodule independently.",
+    "GitHub compare verified both required commits are ancestors of the pinned slang-rhi commit.",
+    "Build follows this SlangPy commit's setup.py macos-arm64-clang preset and pyproject.toml build requirements.",
+    "Slang 2026.20 is the compiler version selected by the pinned external/CMakeLists.txt."
+  ]
+}

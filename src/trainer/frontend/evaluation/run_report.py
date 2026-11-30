@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 import numpy as np
 from PIL import Image
 
+from trainer.backend.compute.metal_support import metal_probe_report
 from trainer.backend.memory.budget import allocated_bytes
 from trainer.common.metrics import psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
@@ -74,6 +75,9 @@ def device_info(pipeline: "TrainingPipeline") -> dict:
         info["features"] = sorted(str(f) for f in device.features)
     except Exception:                                      # noqa: BLE001
         pass
+    # Only an executed GPU probe can certify this; a package version is not evidence.
+    # Reading the cached result does not dispatch work or synchronize the device.
+    info["metal_indirect"] = metal_probe_report(device)
     return info
 
 
